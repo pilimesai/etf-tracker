@@ -1,7 +1,9 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import axios from 'axios';
 import * as cheerio from 'cheerio';
+import { google } from 'googleapis';
 
+// ─── 備援資料 ───────────────────────────────────────────────
 const MOCK_HOLDINGS = [
   { name: "台積電", weight: 9.53 }, { name: "台光電", weight: 8.16 }, { name: "台達電", weight: 6.16 },
   { name: "金像電", weight: 6.01 }, { name: "貿聯-KY", weight: 5.69 }, { name: "奇鋐", weight: 5.60 },
@@ -23,10 +25,75 @@ const MOCK_HOLDINGS = [
   { name: "世界", weight: 0.00 }
 ];
 
-async function scrapeHoldings(): Promise<{ name: string; weight: number }[]> {
-  const fundCode = "49YTW";
-  const url = `https://www.ezmoney.com.tw/ETF/Fund/Info?fundCode=${fundCode}`;
+// ─── Google Sheets 工具函數 ────────────────────────────────
+function getSheetClient() {
+  const credJson = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+  if (!credJson) throw new Error('Missing GOOGLE_SERVICE_ACCOUNT_JSON env var');
 
+  const creds = JSON.parse(credJson);
+  const auth = new google.auth.GoogleAuth({
+    credentials: creds,
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+  return google.sheets({ version: 'v4', auth });
+}
+
+const SHEET_ID = process.env.GOOGLE_SHEET_ID!;
+const SHEET_NAME = 'Holdings'; // 試算表頁籤名稱
+
+// 讀取前一天的持股 → 回傳股票名稱陣列
+async function getPreviousHoldings(todayStr: string): Promise<string[]> {
+  const sheets = getSheetClient();
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId: SHEET_ID,
+    range: `${SHEET_NAME}!A:C`,  // A=日期, B=股票名, C=權重
+  });
+
+  const rows = res.data.values || [];
+  // 找出不是今天、且有資料的最新日期
+  const dates = [...new Set(rows.map(r => r[0]).filter(d => d && d !== todayStr && d !== '日期'))];
+  if (dates.length === 0) return [];
+
+  dates.sort((a, b) => b.localeCompare(a));
+  const prevDate = dates[0];
+
+  return rows
+    .filter(r => r[0] === prevDate)
+    .map(r => r[1])
+    .filter(Boolean);
+}
+
+// 將今日持股寫入試算表
+async function saveHoldingsToSheet(
+  todayStr: string,
+  holdings: { name: string; weight: number }[]
+) {
+  const sheets = getSheetClient();
+
+  // 確認今天資料是否已存在（避免重複寫入）
+  const existing = await sheets.spreadsheets.values.get({
+    spreadsheetId: SHEET_ID,
+    range: `${SHEET_NAME}!A:A`,
+  });
+  const existingDates = (existing.data.values || []).map(r => r[0]);
+  if (existingDates.includes(todayStr)) {
+    console.log(`[Sheets] 今日資料 (${todayStr}) 已存在，跳過寫入`);
+    return;
+  }
+
+  const rows = holdings.map(h => [todayStr, h.name, h.weight.toFixed(2)]);
+  await sheets.spreadsheets.values.append({
+    spreadsheetId: SHEET_ID,
+    range: `${SHEET_NAME}!A:C`,
+    valueInputOption: 'RAW',
+    requestBody: { values: rows },
+  });
+  console.log(`[Sheets] 已寫入 ${rows.length} 筆持股到試算表`);
+}
+
+// ─── 爬取 ezmoney 持股 ────────────────────────────────────
+async function scrapeHoldings(): Promise<{ name: string; weight: number }[]> {
+  const url = `https://www.ezmoney.com.tw/ETF/Fund/Info?fundCode=49YTW`;
   const response = await axios.get(url, {
     timeout: 10000,
     headers: {
@@ -56,35 +123,71 @@ async function scrapeHoldings(): Promise<{ name: string; weight: number }[]> {
     }
   }
 
-  if (holdings.length === 0) throw new Error("No data found");
+  if (holdings.length === 0) throw new Error("No holdings found");
   holdings.sort((a, b) => b.weight - a.weight);
   return holdings;
 }
 
+// ─── 主程式 ───────────────────────────────────────────────
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate');
 
-  const today = new Date().toLocaleDateString('zh-TW', {
+  const todayStr = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
+  const todayDisplay = new Date().toLocaleDateString('zh-TW', {
     year: 'numeric', month: '2-digit', day: '2-digit'
   });
 
+  const hasSheets = !!process.env.GOOGLE_SERVICE_ACCOUNT_JSON && !!process.env.GOOGLE_SHEET_ID;
+
   try {
+    // 1. 爬取今日持股
     const holdings = await scrapeHoldings();
-    console.log(`[API] Scraped ${holdings.length} live holdings`);
+    console.log(`[API] 爬取到 ${holdings.length} 筆持股`);
+
+    let previousNames: string[] = [];
+
+    if (hasSheets) {
+      try {
+        // 2. 從試算表讀取前日持股
+        previousNames = await getPreviousHoldings(todayStr);
+        console.log(`[Sheets] 前日持股共 ${previousNames.length} 筆`);
+
+        // 3. 寫入今日持股
+        await saveHoldingsToSheet(todayStr, holdings);
+      } catch (sheetErr) {
+        console.warn('[Sheets] 試算表操作失敗:', sheetErr);
+      }
+    }
+
+    // 4. 比對進出（今天有、昨天沒有 → 新進；昨天有、今天沒有 → 移出）
+    const todayNames = holdings.map(h => h.name);
+    const holdingsWithTags = holdings.map(h => ({
+      ...h,
+      isNew: previousNames.length > 0 && !previousNames.includes(h.name),
+    }));
+
+    // 計算移出的持股
+    const removedHoldings = previousNames
+      .filter(name => !todayNames.includes(name))
+      .map(name => ({ name, weight: 0, isRemoved: true }));
+
     return res.json({
       fundName: "00981a (統一台灣高息優選基金)",
-      date: today,
-      holdings,
-      source: "live"
+      date: todayDisplay,
+      holdings: holdingsWithTags,
+      removedHoldings,  // 今日移出的持股
+      source: hasSheets ? "live+sheets" : "live",
     });
-  } catch (err) {
-    console.warn("[API] Scraping failed, using mock data:", err);
+
+  } catch (scrapeErr) {
+    console.warn('[API] 爬取失敗，使用備援資料:', scrapeErr);
     return res.json({
       fundName: "00981a (統一台灣高息優選基金)",
-      date: today + " (備援模式)",
+      date: todayDisplay + " (備援模式)",
       holdings: MOCK_HOLDINGS,
-      isMock: true
+      removedHoldings: [],
+      isMock: true,
     });
   }
 }

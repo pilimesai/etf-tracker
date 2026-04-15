@@ -53,6 +53,9 @@ interface FundData {
   fundName: string;
   date: string;
   holdings: Holding[];
+  removedHoldings?: { name: string; weight: number; isRemoved: boolean }[];
+  isMock?: boolean;
+  source?: string;
 }
 
 export default function App() {
@@ -125,6 +128,8 @@ export default function App() {
 
   const top10 = data.holdings.slice(0, 10);
   const totalWeight = data.holdings.reduce((sum, h) => sum + h.weight, 0);
+  const newCount = data.holdings.filter(h => h.isNew).length;
+  const removedCount = (data.removedHoldings || []).length;
 
   const filteredHoldings = data.holdings.filter(h => 
     h.name.toLowerCase().includes(searchTerm.toLowerCase())
@@ -231,6 +236,19 @@ export default function App() {
                   </div>
                 )}
               </AnimatePresence>
+
+              {/* 移出持股區塊 */}
+              {(data.removedHoldings || []).length > 0 && (
+                <div className="px-5 py-4 border-t-2 border-dashed border-red-200 bg-red-50/50">
+                  <div className="font-mono text-[10px] text-red-400 uppercase tracking-widest mb-3">今日移出持股</div>
+                  {(data.removedHoldings || []).map((h, i) => (
+                    <div key={i} className="flex items-center justify-between py-2 border-b border-red-100 last:border-0">
+                      <span className="font-bold text-[14px] text-red-600 line-through opacity-70">{h.name}</span>
+                      <span className="font-mono text-[10px] bg-red-100 text-red-500 px-2 py-0.5 rounded">REMOVED</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </section>
 
