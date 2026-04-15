@@ -3,7 +3,7 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 import { google } from 'googleapis';
 
-// ─── 備援資料 ───────────────────────────────────────────────
+// ─── 備援資料 ────────────────────────────────────────────────
 const MOCK_HOLDINGS = [
   { name: "台積電", weight: 9.53 }, { name: "台光電", weight: 8.16 }, { name: "台達電", weight: 6.16 },
   { name: "金像電", weight: 6.01 }, { name: "貿聯-KY", weight: 5.69 }, { name: "奇鋐", weight: 5.60 },
@@ -25,61 +25,72 @@ const MOCK_HOLDINGS = [
   { name: "世界", weight: 0.00 }
 ];
 
-// ─── Google Sheets 工具函數 ────────────────────────────────
+// ─── Google Sheets helpers ───────────────────────────────────
 function getSheetClient() {
   const credJson = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
-  if (!credJson) throw new Error('Missing GOOGLE_SERVICE_ACCOUNT_JSON env var');
-
-  const creds = JSON.parse(credJson);
+  if (!credJson) throw new Error('Missing GOOGLE_SERVICE_ACCOUNT_JSON');
   const auth = new google.auth.GoogleAuth({
-    credentials: creds,
+    credentials: JSON.parse(credJson),
     scopes: ['https://www.googleapis.com/auth/spreadsheets'],
   });
   return google.sheets({ version: 'v4', auth });
 }
 
 const SHEET_ID = process.env.GOOGLE_SHEET_ID!;
-const SHEET_NAME = 'Holdings'; // 試算表頁籤名稱
+const SHEET_NAME = 'Holdings';
 
-// 讀取前一天的持股 → 回傳股票名稱陣列
-async function getPreviousHoldings(todayStr: string): Promise<string[]> {
+// 讀取所有試算表資料，回傳 { date, holdings[] } 陣列（按日期降序）
+async function readAllFromSheet(): Promise<{ date: string; holdings: { name: string; weight: number }[] }[]> {
   const sheets = getSheetClient();
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId: SHEET_ID,
-    range: `${SHEET_NAME}!A:C`,  // A=日期, B=股票名, C=權重
+    range: `${SHEET_NAME}!A:C`,
   });
+  const rows = (res.data.values || []).filter(r => r[0] && r[0] !== '日期');
 
-  const rows = res.data.values || [];
-  // 找出不是今天、且有資料的最新日期
-  const dates = [...new Set(rows.map(r => r[0]).filter(d => d && d !== todayStr && d !== '日期'))];
-  if (dates.length === 0) return [];
+  const grouped: Record<string, { name: string; weight: number }[]> = {};
+  for (const row of rows) {
+    const date = row[0];
+    if (!grouped[date]) grouped[date] = [];
+    grouped[date].push({ name: row[1], weight: parseFloat(row[2]) });
+  }
 
-  dates.sort((a, b) => b.localeCompare(a));
-  const prevDate = dates[0];
-
-  return rows
-    .filter(r => r[0] === prevDate)
-    .map(r => r[1])
-    .filter(Boolean);
+  return Object.keys(grouped)
+    .sort((a, b) => b.localeCompare(a))
+    .map(date => ({ date, holdings: grouped[date] }));
 }
 
-// 將今日持股寫入試算表
-async function saveHoldingsToSheet(
-  todayStr: string,
-  holdings: { name: string; weight: number }[]
-) {
+// 寫入今日持股（若今天已有就跳過）
+async function saveToSheet(todayStr: string, holdings: { name: string; weight: number }[]) {
   const sheets = getSheetClient();
-
-  // 確認今天資料是否已存在（避免重複寫入）
   const existing = await sheets.spreadsheets.values.get({
     spreadsheetId: SHEET_ID,
     range: `${SHEET_NAME}!A:A`,
   });
   const existingDates = (existing.data.values || []).map(r => r[0]);
   if (existingDates.includes(todayStr)) {
-    console.log(`[Sheets] 今日資料 (${todayStr}) 已存在，跳過寫入`);
+    console.log(`[Sheets] ${todayStr} 已存在，跳過寫入`);
     return;
   }
+
+  // 確認 Holdings 頁籤存在（若無自動建立）
+  try {
+    const info = await sheets.spreadsheets.get({ spreadsheetId: SHEET_ID });
+    const tabExists = info.data.sheets?.some(s => s.properties?.title === SHEET_NAME);
+    if (!tabExists) {
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId: SHEET_ID,
+        requestBody: { requests: [{ addSheet: { properties: { title: SHEET_NAME } } }] },
+      });
+      // 寫入標題列
+      await sheets.spreadsheets.values.append({
+        spreadsheetId: SHEET_ID,
+        range: `${SHEET_NAME}!A:C`,
+        valueInputOption: 'RAW',
+        requestBody: { values: [['日期', '股票名稱', '權重']] },
+      });
+    }
+  } catch {}
 
   const rows = holdings.map(h => [todayStr, h.name, h.weight.toFixed(2)]);
   await sheets.spreadsheets.values.append({
@@ -88,13 +99,12 @@ async function saveHoldingsToSheet(
     valueInputOption: 'RAW',
     requestBody: { values: rows },
   });
-  console.log(`[Sheets] 已寫入 ${rows.length} 筆持股到試算表`);
+  console.log(`[Sheets] 已寫入 ${rows.length} 筆`);
 }
 
-// ─── 爬取 ezmoney 持股 ────────────────────────────────────
+// ─── 爬取 ezmoney ────────────────────────────────────────────
 async function scrapeHoldings(): Promise<{ name: string; weight: number }[]> {
-  const url = `https://www.ezmoney.com.tw/ETF/Fund/Info?fundCode=49YTW`;
-  const response = await axios.get(url, {
+  const response = await axios.get(`https://www.ezmoney.com.tw/ETF/Fund/Info?fundCode=49YTW`, {
     timeout: 10000,
     headers: {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -103,91 +113,98 @@ async function scrapeHoldings(): Promise<{ name: string; weight: number }[]> {
       "Referer": "https://www.ezmoney.com.tw/",
     },
   });
-
   const $ = cheerio.load(response.data);
   const holdings: { name: string; weight: number }[] = [];
-
   const dataAssetAttr = $("#DataAsset").attr("data-content");
   if (dataAssetAttr) {
-    const decodedJson = cheerio.load(dataAssetAttr).text();
-    const assetData = JSON.parse(decodedJson);
+    const assetData = JSON.parse(cheerio.load(dataAssetAttr).text());
     if (Array.isArray(assetData)) {
       const stockAsset = assetData.find((a: any) => a.AssetCode === "ST");
-      if (stockAsset && Array.isArray(stockAsset.Details)) {
-        stockAsset.Details.forEach((detail: any) => {
-          if (detail.DetailName && detail.NavRate != null) {
-            holdings.push({ name: detail.DetailName, weight: parseFloat(detail.NavRate) });
-          }
+      if (stockAsset?.Details) {
+        stockAsset.Details.forEach((d: any) => {
+          if (d.DetailName && d.NavRate != null)
+            holdings.push({ name: d.DetailName, weight: parseFloat(d.NavRate) });
         });
       }
     }
   }
-
-  if (holdings.length === 0) throw new Error("No holdings found");
-  holdings.sort((a, b) => b.weight - a.weight);
-  return holdings;
+  if (holdings.length === 0) throw new Error("No data");
+  return holdings.sort((a, b) => b.weight - a.weight);
 }
 
-// ─── 主程式 ───────────────────────────────────────────────
+// ─── 主程式 ──────────────────────────────────────────────────
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 's-maxage=3600, stale-while-revalidate');
 
-  const todayStr = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
-  const todayDisplay = new Date().toLocaleDateString('zh-TW', {
-    year: 'numeric', month: '2-digit', day: '2-digit'
-  });
+  const todayStr = new Date().toISOString().split('T')[0];
+  const todayDisplay = new Date().toLocaleDateString('zh-TW', { year: 'numeric', month: '2-digit', day: '2-digit' });
+  const hasSheets = !!(process.env.GOOGLE_SERVICE_ACCOUNT_JSON && process.env.GOOGLE_SHEET_ID);
 
-  const hasSheets = !!process.env.GOOGLE_SERVICE_ACCOUNT_JSON && !!process.env.GOOGLE_SHEET_ID;
+  let allSheetData: { date: string; holdings: { name: string; weight: number }[] }[] = [];
 
+  // 先讀試算表（不論爬取成不成功都需要）
+  if (hasSheets) {
+    try {
+      allSheetData = await readAllFromSheet();
+      console.log(`[Sheets] 讀到 ${allSheetData.length} 天的歷史資料`);
+    } catch (e) {
+      console.warn('[Sheets] 讀取失敗:', e);
+    }
+  }
+
+  // 嘗試爬取最新資料
+  let liveHoldings: { name: string; weight: number }[] | null = null;
   try {
-    // 1. 爬取今日持股
-    const holdings = await scrapeHoldings();
-    console.log(`[API] 爬取到 ${holdings.length} 筆持股`);
+    liveHoldings = await scrapeHoldings();
+    console.log(`[API] 爬取成功：${liveHoldings.length} 筆`);
 
-    let previousNames: string[] = [];
-
+    // 爬取成功 → 寫入試算表
     if (hasSheets) {
       try {
-        // 2. 從試算表讀取前日持股
-        previousNames = await getPreviousHoldings(todayStr);
-        console.log(`[Sheets] 前日持股共 ${previousNames.length} 筆`);
-
-        // 3. 寫入今日持股
-        await saveHoldingsToSheet(todayStr, holdings);
-      } catch (sheetErr) {
-        console.warn('[Sheets] 試算表操作失敗:', sheetErr);
+        await saveToSheet(todayStr, liveHoldings);
+      } catch (e) {
+        console.warn('[Sheets] 寫入失敗:', e);
       }
     }
+  } catch (e) {
+    console.warn('[API] 爬取失敗，使用試算表或備援資料');
+  }
 
-    // 4. 比對進出（今天有、昨天沒有 → 新進；昨天有、今天沒有 → 移出）
-    const todayNames = holdings.map(h => h.name);
-    const holdingsWithTags = holdings.map(h => ({
+  // 決定今日顯示資料
+  const todayFromSheet = allSheetData.find(d => d.date === todayStr);
+  const todayHoldings = liveHoldings ?? todayFromSheet?.holdings ?? null;
+
+  // 昨日資料（用於比對）
+  const prevData = allSheetData.find(d => d.date !== todayStr);
+  const prevNames = prevData?.holdings.map(h => h.name) ?? [];
+
+  if (todayHoldings) {
+    const todayNames = todayHoldings.map(h => h.name);
+    const holdingsWithTags = todayHoldings.map(h => ({
       ...h,
-      isNew: previousNames.length > 0 && !previousNames.includes(h.name),
+      isNew: prevNames.length > 0 && !prevNames.includes(h.name),
     }));
-
-    // 計算移出的持股
-    const removedHoldings = previousNames
+    const removedHoldings = prevNames
       .filter(name => !todayNames.includes(name))
       .map(name => ({ name, weight: 0, isRemoved: true }));
 
+    const sourceLabel = liveHoldings ? 'live' : (todayFromSheet ? 'sheets-cache' : 'sheets');
     return res.json({
       fundName: "00981a (統一台灣高息優選基金)",
       date: todayDisplay,
       holdings: holdingsWithTags,
-      removedHoldings,  // 今日移出的持股
-      source: hasSheets ? "live+sheets" : "live",
-    });
-
-  } catch (scrapeErr) {
-    console.warn('[API] 爬取失敗，使用備援資料:', scrapeErr);
-    return res.json({
-      fundName: "00981a (統一台灣高息優選基金)",
-      date: todayDisplay + " (備援模式)",
-      holdings: MOCK_HOLDINGS,
-      removedHoldings: [],
-      isMock: true,
+      removedHoldings,
+      source: sourceLabel,
     });
   }
+
+  // 最終備援：靜態資料
+  return res.json({
+    fundName: "00981a (統一台灣高息優選基金)",
+    date: todayDisplay + " (備援模式)",
+    holdings: MOCK_HOLDINGS,
+    removedHoldings: [],
+    isMock: true,
+  });
 }
