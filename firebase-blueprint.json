@@ -1,0 +1,31 @@
+{
+  "entities": {
+    "DailyHoldings": {
+      "title": "Daily Holdings",
+      "description": "Historical record of ETF holdings for a specific date",
+      "type": "object",
+      "properties": {
+        "fundCode": { "type": "string", "description": "The unique code for the fund (e.g., 49YTW)" },
+        "date": { "type": "string", "format": "date", "description": "The date of the holdings record (YYYY-MM-DD)" },
+        "holdings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": { "type": "string" },
+              "weight": { "type": "number" }
+            }
+          }
+        },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fundCode", "date", "holdings", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/daily_holdings/{id}": {
+      "schema": "DailyHoldings",
+      "description": "Collection of daily holdings snapshots"
+    }
+  }
+}

@@ -1,0 +1,27 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    // Collection: daily_holdings
+    // Fields:
+    //   - fundCode: string (required)
+    //   - date: string (required, YYYY-MM-DD)
+    //   - holdings: list of objects (name: string, weight: number)
+    //   - createdAt: timestamp (required)
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    match /daily_holdings/{id} {
+      // Allow reading holdings for everyone (or restricted to authenticated users)
+      allow read: if true; 
+      
+      // Only allow the server/admin to write (for this app, we'll allow authenticated users to trigger updates for now)
+      allow create, update: if isAuthenticated();
+    }
+  }
+}
